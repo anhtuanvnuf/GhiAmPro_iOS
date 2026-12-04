@@ -42,9 +42,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var playbackTimer: Timer?
 
+    private var hasCheckedInitialPermission = false
+
     override init() {
         super.init()
         recordings = RecordingStore.load()
+    }
+
+    func initializeOnAppear() {
+        guard !hasCheckedInitialPermission else { return }
+        hasCheckedInitialPermission = true
         checkAndRequestPermissionOnce()
     }
 
@@ -103,12 +110,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
             try session.setActive(true)
 
-            let nullURL = FileManager.default.temporaryDirectory.appendingPathComponent("vox_monitor.caf")
+            let nullURL = FileManager.default.temporaryDirectory.appendingPathComponent("vox_monitor.m4a")
             let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatAppleLossless),
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
                 AVSampleRateKey: 16000.0,
                 AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.min.rawValue
+                AVEncoderAudioQualityKey: AVAudioQuality.low.rawValue
             ]
             let rec = try AVAudioRecorder(url: nullURL, settings: settings)
             rec.isMeteringEnabled = true

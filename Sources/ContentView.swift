@@ -127,6 +127,11 @@ struct ContentView: View {
                     }
                 }
             }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    manager.initializeOnAppear()
+                }
+            }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
                     manager.refreshPermissionOnForeground()
