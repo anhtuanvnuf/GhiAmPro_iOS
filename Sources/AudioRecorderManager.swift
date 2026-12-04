@@ -9,6 +9,25 @@ enum MicPermissionState {
     case denied
 }
 
+// Non-isolated Obj-C callback bridges to prevent Xcode 16 / Swift 6 @MainActor runtime crashes
+private enum AudioPermissionBridge {
+    static func requestMicPermission(completion: @escaping @Sendable (Bool) -> Void) {
+        AVAudioSession.sharedInstance().requestRecordPermission { allowed in
+            DispatchQueue.main.async {
+                completion(allowed)
+            }
+        }
+    }
+
+    static func requestSpeechPermission(completion: @escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void) {
+        SFSpeechRecognizer.requestAuthorization { status in
+            DispatchQueue.main.async {
+                completion(status)
+            }
+        }
+    }
+}
+
 @MainActor
 final class AudioRecorderManager: NSObject, ObservableObject {
     @Published var recordings: [RecordingItem] = []
@@ -41,7 +60,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     private var audioPlayer: AVAudioPlayer?
     private var playbackTimer: Timer?
-
+    private var speechTask: SFSpeechRecognitionTask?
     private var hasCheckedInitialPermission = false
 
     override init() {
@@ -66,7 +85,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         case .denied:
             micPermission = .denied
         case .undetermined:
-            session.requestRecordPermission { [weak self] allowed in
+            AudioPermissionBridge.requestMicPermission { [weak self] allowed in
                 Task { @MainActor in
                     guard let self else { return }
                     self.micPermission = allowed ? .granted : .denied
@@ -107,7 +126,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try session.setActive(true)
 
             let nullURL = FileManager.default.temporaryDirectory.appendingPathComponent("vox_monitor.m4a")
@@ -125,7 +144,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
             meterTimer?.invalidate()
             meterTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     self?.pollVoiceLevel()
                 }
             }
@@ -189,7 +208,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             openAppPermissionSettings()
             return
         }
-        stopPlayback()
+        stopPlayback(resumeMonitor: false)
         stopMonitor()
 
         do {
@@ -220,7 +239,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
             meterTimer?.invalidate()
             meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     self?.pollVoiceLevel()
                 }
             }
@@ -320,7 +339,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
             playbackTimer?.invalidate()
             playbackTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     guard let self, let p = self.audioPlayer else { return }
                     self.playbackTime = p.currentTime
                 }
@@ -358,7 +377,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     // MARK: - Native Apple Vietnamese Speech-to-Text (Free, No API Key)
 
     func transcribeRecording(_ item: RecordingItem) {
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+        AudioPermissionBridge.requestSpeechPermission { [weak self] status in
             Task { @MainActor in
                 guard let self else { return }
                 guard status == .authorized else {
@@ -366,27 +385,36 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                     self.openAppPermissionSettings()
                     return
                 }
-                guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "vi-VN")),
-                      recognizer.isAvailable else {
-                    self.statusBanner = "Nhận diện giọng nói Tiếng Việt hiện chưa sẵn sàng."
-                    return
-                }
+                self.runSpeechRecognition(for: item)
+            }
+        }
+    }
 
-                self.transcribingId = item.id
-                let request = SFSpeechURLRecognitionRequest(url: item.fileURL)
-                request.shouldReportPartialResults = false
+    nonisolated private func runSpeechRecognition(for item: RecordingItem) {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "vi-VN")),
+              recognizer.isAvailable else {
+            DispatchQueue.main.async { [weak self] in
+                self?.statusBanner = "Nhận diện giọng nói Tiếng Việt hiện chưa sẵn sàng."
+            }
+            return
+        }
 
-                recognizer.recognitionTask(with: request) { [weak self] result, error in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        if let result, result.isFinal {
-                            self.updateTranscript(for: item.id, text: result.bestTranscription.formattedString)
-                            self.transcribingId = nil
-                        } else if let error {
-                            self.statusBanner = "Không chuyển được văn bản: \(error.localizedDescription)"
-                            self.transcribingId = nil
-                        }
-                    }
+        DispatchQueue.main.async { [weak self] in
+            self?.transcribingId = item.id
+        }
+
+        let request = SFSpeechURLRecognitionRequest(url: item.fileURL)
+        request.shouldReportPartialResults = false
+
+        recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let result, result.isFinal {
+                    self.updateTranscript(for: item.id, text: result.bestTranscription.formattedString)
+                    self.transcribingId = nil
+                } else if let error {
+                    self.statusBanner = "Không chuyển được văn bản: \(error.localizedDescription)"
+                    self.transcribingId = nil
                 }
             }
         }
@@ -423,7 +451,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
 extension AudioRecorderManager: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
+        DispatchQueue.main.async {
             self.stopPlayback(resumeMonitor: true)
         }
     }
